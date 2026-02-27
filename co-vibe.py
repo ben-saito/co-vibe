@@ -741,6 +741,7 @@ class Config:
         self.anthropic_api_key = ""
         self.openai_api_key = ""
         self.groq_api_key = ""
+        self.minimax_api_key = ""
         # Ollama (local LLM provider — no API key needed)
         self.ollama_base_url = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
         self.ollama_enabled = False  # auto-detected during _auto_detect_model
@@ -806,6 +807,8 @@ class Config:
                             self.openai_api_key = val
                         elif key == "GROQ_API_KEY":
                             self.groq_api_key = val
+                        elif key == "MINIMAX_API_KEY":
+                            self.minimax_api_key = val
                         elif key == "CO_VIBE_STRATEGY":
                             self.strategy = val
                         elif key == "CO_VIBE_MODEL":
@@ -863,6 +866,8 @@ class Config:
                         self.openai_api_key = val
                     elif key == "GROQ_API_KEY" and val:
                         self.groq_api_key = val
+                    elif key == "MINIMAX_API_KEY" and val:
+                        self.minimax_api_key = val
                     elif key == "OLLAMA_BASE_URL" and val:
                         self.ollama_base_url = val
                     elif key == "MAX_TOKENS" and val:
@@ -891,6 +896,8 @@ class Config:
             self.openai_api_key = os.environ["OPENAI_API_KEY"]
         if os.environ.get("GROQ_API_KEY"):
             self.groq_api_key = os.environ["GROQ_API_KEY"]
+        if os.environ.get("MINIMAX_API_KEY"):
+            self.minimax_api_key = os.environ["MINIMAX_API_KEY"]
         if os.environ.get("OLLAMA_BASE_URL"):
             self.ollama_base_url = os.environ["OLLAMA_BASE_URL"]
         if os.environ.get("CO_VIBE_STRATEGY"):
@@ -989,6 +996,7 @@ class Config:
         "llama3.3:70b": 32768,
         "codellama:34b": 16384,
         "qwen3:32b": 32768,
+        "MiniMax-M2.5": 200000,
     }
 
     # ── 3-tier orchestration ──────────────────────────────────────────────
@@ -1007,10 +1015,11 @@ class Config:
     # Strategy determines which tier to use as default for the main agent loop.
     # "auto" uses balanced for normal, promotes to strong for complex, demotes to fast for simple.
     STRATEGY_TIER_MAP = {
-        "strong": "strong",
-        "auto":   "balanced",   # default tier; orchestrator overrides per-request
-        "fast":   "fast",
-        "cheap":  "fast",
+        "strong":       "strong",
+        "auto":         "balanced",   # default tier; orchestrator overrides per-request
+        "fast":         "fast",
+        "cheap":        "fast",
+        "opus-minimax": "balanced",   # default; orchestrator routes design→strong, coding→coding
     }
 
     # Map model names to providers
@@ -1036,6 +1045,7 @@ class Config:
         "deepseek-coder-v2:16b": "ollama",
         "llama3.3:70b": "ollama",
         "codellama:34b": "ollama",
+        "MiniMax-M2.5": "minimax",
         "qwen3:32b": "ollama",
     }
 
@@ -1466,6 +1476,8 @@ class MultiProviderClient:
         ("ollama",    "qwen3:32b",                   "balanced", 32768),
         ("ollama",    "qwen2.5-coder:7b",            "fast",     32768),
         ("ollama",    "codellama:34b",               "fast",     16384),
+        # MiniMax — high-performance coding at 1/20th cost of Opus
+        ("minimax",   "MiniMax-M2.5",                "coding",   200000),
     ]
 
     PROVIDER_ENDPOINTS = {
@@ -1473,21 +1485,24 @@ class MultiProviderClient:
         "openai":    "https://api.openai.com/v1",
         "groq":      "https://api.groq.com/openai/v1",
         "ollama":    "http://localhost:11434/v1",  # overridden by config
+        "minimax":   "https://api.minimax.io/anthropic",  # Anthropic-compatible API
     }
 
     PROVIDER_KEY_ENVS = {
         "anthropic": "ANTHROPIC_API_KEY",
         "openai":    "OPENAI_API_KEY",
         "groq":      "GROQ_API_KEY",
+        "minimax":   "MINIMAX_API_KEY",
         # Ollama has no API key — uses dummy "ollama" token
     }
 
     # Strategy -> preferred tier ordering
     STRATEGY_TIERS = {
-        "strong":   ["strong", "balanced", "fast"],
-        "auto":     ["balanced", "strong", "fast"],
-        "fast":     ["fast", "balanced", "strong"],
-        "cheap":    ["fast", "balanced", "strong"],
+        "strong":       ["strong", "balanced", "fast"],
+        "auto":         ["balanced", "strong", "fast"],
+        "fast":         ["fast", "balanced", "strong"],
+        "cheap":        ["fast", "balanced", "strong"],
+        "opus-minimax": ["coding", "strong", "balanced", "fast"],  # design→Opus, coding→MiniMax
     }
 
     def __init__(self, config):
@@ -1508,6 +1523,7 @@ class MultiProviderClient:
             "anthropic": getattr(config, "anthropic_api_key", ""),
             "openai": getattr(config, "openai_api_key", ""),
             "groq": getattr(config, "groq_api_key", ""),
+            "minimax": getattr(config, "minimax_api_key", ""),
         }
         for provider, env_var in self.PROVIDER_KEY_ENVS.items():
             key = _config_keys.get(provider, "") or os.environ.get(env_var, "")
@@ -1556,7 +1572,7 @@ class MultiProviderClient:
         endpoint = self.PROVIDER_ENDPOINTS[provider]
         for attempt in range(retries):
             try:
-                if provider == "anthropic":
+                if provider in ("anthropic", "minimax"):
                     url = f"{endpoint}/v1/models"
                     req = urllib.request.Request(url, method="GET", headers={
                         "x-api-key": self._api_keys[provider],
@@ -1947,13 +1963,14 @@ class MultiProviderClient:
 
     # ── Anthropic native API ────────────────────────────────────────────────
 
-    def _chat_anthropic(self, model_id, messages, tools, stream):
-        """Call Anthropic Messages API natively.
+    def _chat_anthropic(self, model_id, messages, tools, stream, provider_override=None):
+        """Call Anthropic Messages API natively (also used for MiniMax via provider_override).
 
         Streaming: yields OpenAI-format chunk dicts.
         Non-streaming: returns OpenAI-format response dict.
         """
-        api_key = self._api_keys["anthropic"]
+        _provider = provider_override or "anthropic"
+        api_key = self._api_keys[_provider]
         system_text, anth_messages = self._messages_to_anthropic(messages)
         anth_tools = self._tools_to_anthropic(tools) if tools else []
 
@@ -1978,7 +1995,7 @@ class MultiProviderClient:
             "anthropic-version": "2023-06-01",
         }
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        url = f"{self.PROVIDER_ENDPOINTS['anthropic']}/v1/messages"
+        url = f"{self.PROVIDER_ENDPOINTS[_provider]}/v1/messages"
 
         if self.debug:
             print(f"{C.DIM}[debug] POST {url} model={model_id} "
@@ -2349,8 +2366,9 @@ class MultiProviderClient:
         while retry_count < MAX_RETRIES:
             tried_providers.add(provider)
             try:
-                if provider == "anthropic":
-                    result = self._chat_anthropic(model_id, messages, tools, stream)
+                if provider in ("anthropic", "minimax"):
+                    result = self._chat_anthropic(model_id, messages, tools, stream,
+                                                 provider_override=provider)
                 else:
                     result = self._chat_openai_compat(
                         provider, model_id, messages, tools, stream
@@ -9358,8 +9376,8 @@ class Agent:
         if config.model and config.model != config.DEFAULT_MODEL:
             return config.model
 
-        # If strategy is not "auto", always use the strategy's fixed tier
-        if config.strategy != "auto":
+        # If strategy is not "auto" and not "opus-minimax", always use the strategy's fixed tier
+        if config.strategy not in ("auto", "opus-minimax"):
             tier = Config.STRATEGY_TIER_MAP.get(config.strategy, "balanced")
             return f"tier:{tier}"
 
@@ -9368,7 +9386,15 @@ class Agent:
             return f"tier:{self._last_tier}"
 
         # Auto-detect complexity from user text
-        classified_tier = self._classify_complexity(user_text)
+        # opus-minimax strategy: route by task type (design→Opus, coding→MiniMax)
+        if config.strategy == "opus-minimax":
+            task_type = self._classify_task_type(user_text)
+            if task_type == "design":
+                classified_tier = "strong"   # → Opus
+            else:
+                classified_tier = "coding"   # → MiniMax
+        else:
+            classified_tier = self._classify_complexity(user_text)
         tier = classified_tier
 
         # Consult ExecutionMemory for tier recommendation based on past results
@@ -9401,8 +9427,33 @@ class Agent:
         return f"tier:{tier}"
 
     @staticmethod
+    def _classify_task_type(text):
+        """Classify task as 'design' or 'coding' for opus-minimax strategy.
+        Design tasks → Opus (strong tier), Coding tasks → MiniMax (coding tier).
+        """
+        if not text:
+            return "coding"
+        text_lower = text.lower()
+
+        # Design / documentation / planning / review patterns
+        design_patterns = [
+            r'(?:設計|アーキテクチャ|design|architect|plan|方針|構成)',
+            r'(?:ドキュメント|README|仕様書|document|spec|survey|論文)',
+            r'(?:レビュー|review|分析|analysis|検討|evaluate|判断)',
+            r'(?:提案|propose|suggest|recommend|strategy|戦略)',
+            r'(?:要件|requirement|user.?story|ユースケース)',
+            r'(?:比較|compare|選定|choose|select|which.*(?:better|best))',
+            r'(?:explain|教えて|説明|なぜ|why|how.*should)',
+            r'(?:UI.*文言|ラベル|日本語.*テキスト|翻訳|translate)',
+        ]
+        for pat in design_patterns:
+            if re.search(pat, text_lower):
+                return "design"
+        return "coding"
+
+    @staticmethod
     def _classify_complexity(text):
-        """Classify user request complexity into strong/balanced/fast."""
+        """Classify user request complexity into strong/balanced/fast/coding."""
         if not text:
             return "balanced"
         text_lower = text.lower()
