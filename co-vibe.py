@@ -80,6 +80,32 @@ _active_scroll_region = None
 _active_cancel_events = []  # list of threading.Event objects to signal on Ctrl+C
 _active_cancel_events_lock = threading.Lock()
 
+# ── stream-json output support ─────────────────────────────────────────────
+# When --output-format stream-json is active, sys.stdout is redirected to
+# stderr so TUI output doesn't pollute the JSON stream.  _stream_json_out
+# holds a reference to the real stdout for emitting JSON Lines.
+_stream_json_out = None   # real stdout reference (set in main() for stream-json mode)
+
+class _StderrProxy:
+    """Proxy stdout → stderr (used in stream-json mode to suppress TUI output)."""
+    def write(self, s):
+        sys.stderr.write(s)
+    def flush(self):
+        sys.stderr.flush()
+    def isatty(self):
+        return False
+    def fileno(self):
+        return sys.stderr.fileno()
+    @property
+    def encoding(self):
+        return sys.stderr.encoding
+
+def _emit_json(data):
+    """Write a JSON Line to the real stdout (stream-json mode)."""
+    if _stream_json_out is not None:
+        _stream_json_out.write(json.dumps(data, ensure_ascii=False) + "\n")
+        _stream_json_out.flush()
+
 def _scroll_aware_print(*args, **kwargs):
     """Print within scroll region or normal print.
     When scroll region is active, acquires its lock to prevent text from
@@ -736,6 +762,7 @@ class Config:
         self.session_id = None
         self.list_sessions = False
         self.cwd = os.getcwd()
+        self.output_format = "text"  # --output-format: "text" or "stream-json"
 
         # API keys (loaded from .env or environment)
         self.anthropic_api_key = ""
@@ -930,8 +957,8 @@ class Config:
         )
         parser.add_argument("-p", "--prompt", help="One-shot prompt (non-interactive)")
         parser.add_argument("-m", "--model", help="Model name (e.g. claude-sonnet-4-6, gpt-5.2)")
-        parser.add_argument("--strategy", choices=["auto", "strong", "fast", "cheap"],
-                            help="Routing strategy: auto/strong/fast/cheap")
+        parser.add_argument("--strategy", choices=["auto", "strong", "fast", "cheap", "opus-minimax"],
+                            help="Routing strategy: auto/strong/fast/cheap/opus-minimax")
         parser.add_argument("-y", "--yes", action="store_true", help="Auto-approve all tool calls")
         parser.add_argument("--debug", action="store_true", help="Debug mode")
         parser.add_argument("--resume", action="store_true", help="Resume last session")
@@ -943,6 +970,8 @@ class Config:
         parser.add_argument("--version", action="version", version=f"co-vibe {__version__}")
         parser.add_argument("--dangerously-skip-permissions", action="store_true",
                             help="Alias for -y (compatibility)")
+        parser.add_argument("--output-format", choices=["text", "stream-json"], default="text",
+                            help="Output format: text (default) or stream-json (JSON Lines for machine use)")
         args = parser.parse_args(argv)
 
         if args.prompt:
@@ -968,6 +997,8 @@ class Config:
             self.temperature = args.temperature
         if args.context_window is not None:
             self.context_window = args.context_window
+        if args.output_format:
+            self.output_format = args.output_format
 
     # Model-specific context window sizes for cloud providers
     MODEL_CONTEXT_SIZES = {
@@ -9845,6 +9876,43 @@ class Agent:
                 # 3. Add to history
                 self.session.add_assistant_message(text, tool_calls if tool_calls else None)
 
+                # stream-json: emit assistant message
+                if self.config.output_format == "stream-json" and (text or tool_calls):
+                    _msg_id = f"msg_{uuid.uuid4().hex[:24]}"
+                    _content = []
+                    if text:
+                        _content.append({"type": "text", "text": text})
+                    if tool_calls:
+                        for _tc in tool_calls:
+                            _fn = _tc.get("function", {})
+                            _raw_args = _fn.get("arguments", "{}")
+                            try:
+                                _parsed_args = json.loads(_raw_args) if isinstance(_raw_args, str) else _raw_args
+                            except (json.JSONDecodeError, ValueError):
+                                _parsed_args = {"raw": str(_raw_args)}
+                            _content.append({
+                                "type": "tool_use",
+                                "id": _tc.get("id", f"toolu_{uuid.uuid4().hex[:24]}"),
+                                "name": _fn.get("name", ""),
+                                "input": _parsed_args,
+                            })
+                    _emit_json({
+                        "type": "assistant",
+                        "message": {
+                            "model": self.config.model,
+                            "id": _msg_id,
+                            "type": "message",
+                            "role": "assistant",
+                            "content": _content,
+                            "stop_reason": "end_turn" if not tool_calls else "tool_use",
+                            "usage": {
+                                "input_tokens": self.session.get_token_estimate(),
+                                "output_tokens": len(text) // 4 if text else 0,
+                            },
+                        },
+                        "session_id": self.session.session_id,
+                    })
+
                 # 4. If no tool calls, we're done
                 if not tool_calls:
                     break
@@ -9945,6 +10013,15 @@ class Agent:
 
                     # Execute all in parallel, buffer results, display in original order
                     futures_map = {}
+                    # stream-json: emit tool_use for all parallel calls before execution
+                    if self.config.output_format == "stream-json":
+                        for _vtc_id, _vtool_name, _vtool_params, _vtool in validated_calls:
+                            _emit_json({
+                                "type": "tool_use",
+                                "tool": f"{_vtool_name}Tool",
+                                "input": _vtool_params,
+                                "id": _vtc_id,
+                            })
                     pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
                     try:
                         for item in validated_calls:
@@ -9972,6 +10049,15 @@ class Agent:
                         self.tui.show_tool_result(tool_name, result.output, result.is_error,
                                                   duration=_pdur, params=tool_params)
                         results.append(result)
+                        # stream-json: emit tool_result after parallel execution
+                        if self.config.output_format == "stream-json":
+                            _emit_json({
+                                "type": "tool_result",
+                                "tool": f"{tool_name}Tool",
+                                "output": str(result.output) if result.output is not None else "",
+                                "id": tc_id,
+                                "is_error": result.is_error,
+                            })
                 else:
                     # Sequential execution (preserves ordering for side-effecting tools)
                     for tc_id, tool_name, tool_params, tool in validated_calls:
@@ -9985,6 +10071,14 @@ class Agent:
                             is_long_op = tool_name in ("Bash", "WebFetch", "WebSearch")
                             if is_long_op:
                                 self.tui.start_tool_status(tool_name)
+                            # stream-json: emit tool_use before execution
+                            if self.config.output_format == "stream-json":
+                                _emit_json({
+                                    "type": "tool_use",
+                                    "tool": f"{tool_name}Tool",
+                                    "input": tool_params,
+                                    "id": tc_id,
+                                })
                             _tool_t0 = time.time()
                             output = tool.execute(tool_params)
                             _tool_dur = time.time() - _tool_t0
@@ -9996,6 +10090,15 @@ class Agent:
                             self.tui.show_tool_result(tool_name, output, is_error=_is_err,
                                                       duration=_tool_dur, params=tool_params)
                             results.append(ToolResult(tc_id, output, _is_err))
+                            # stream-json: emit tool_result after execution
+                            if self.config.output_format == "stream-json":
+                                _emit_json({
+                                    "type": "tool_result",
+                                    "tool": f"{tool_name}Tool",
+                                    "output": str(output) if output is not None else "",
+                                    "id": tc_id,
+                                    "is_error": _is_err,
+                                })
 
                             # Refresh file watcher snapshot after writes
                             if tool_name in ("Write", "Edit") and self.file_watcher.enabled:
@@ -10188,10 +10291,16 @@ def main():
             print(f"{s['id']:<20} {s['modified']:<18} {s['messages']:<10} {s['size']:<10}")
         return
 
+    # stream-json mode: redirect stdout → stderr so TUI output doesn't pollute JSON stream
+    global _stream_json_out
+    if config.output_format == "stream-json":
+        _stream_json_out = sys.stdout
+        sys.stdout = _StderrProxy()
+
     # Show banner immediately so user sees output while connecting
     tui = TUI(config)
-    if not config.prompt:
-        tui.banner(config, model_ok=True)  # skip banner in one-shot mode (-p)
+    if not config.prompt and config.output_format != "stream-json":
+        tui.banner(config, model_ok=True)  # skip banner in one-shot / stream-json mode
 
     # Check API provider connection
     client = MultiProviderClient(config)
@@ -10343,8 +10452,34 @@ def main():
 
     # One-shot mode
     if config.prompt:
+        # stream-json: emit init before running
+        if config.output_format == "stream-json":
+            _emit_json({
+                "type": "system",
+                "subtype": "init",
+                "cwd": config.cwd,
+                "session_id": session.session_id,
+                "tools": registry.names(),
+                "model": config.model,
+                "permissionMode": "default",
+            })
+        _run_start_time = time.time()
         agent.run(config.prompt)
         session.save()
+        # stream-json: emit result after running
+        if config.output_format == "stream-json":
+            _emit_json({
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "duration_ms": int((time.time() - _run_start_time) * 1000),
+                "session_id": session.session_id,
+                "total_cost_usd": 0.0,
+                "usage": {
+                    "input_tokens": session.get_token_estimate(),
+                    "output_tokens": 0,
+                },
+            })
         return
 
     # Interactive mode
