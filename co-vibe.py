@@ -1158,6 +1158,8 @@ class Config:
             return True
         if provider == "ollama" and self.ollama_enabled:
             return True
+        if provider == "minimax" and self.minimax_api_key:
+            return True
         return False
 
     def _apply_context_window(self, model_name):
@@ -1584,6 +1586,9 @@ class MultiProviderClient:
 
         # Provider health tracking: {provider: {"failures": int, "last_fail": float, "reason": str}}
         self._provider_health = {}
+        
+        # Track the last model actually used (for accurate reporting)
+        self.last_used_model = None
         self._health_lock = threading.Lock()
         self._health_cooldown = 60  # seconds before retrying an unhealthy provider
 
@@ -2404,8 +2409,9 @@ class MultiProviderClient:
                     result = self._chat_openai_compat(
                         provider, model_id, messages, tools, stream
                     )
-                # Success — mark provider healthy
+                # Success — mark provider healthy and track the model used
                 self._mark_provider_healthy(provider)
+                self.last_used_model = model_id
                 return result
             except RateLimitError as e:
                 retry_count += 1
@@ -9469,13 +9475,13 @@ class Agent:
         # Design / documentation / planning / review patterns
         design_patterns = [
             r'(?:設計|アーキテクチャ|design|architect|plan|方針|構成)',
-            r'(?:ドキュメント|README|仕様書|document|spec|survey|論文)',
+            r'(?:ドキュメント|readme|仕様書|document|spec|survey|論文)',
             r'(?:レビュー|review|分析|analysis|検討|evaluate|判断)',
             r'(?:提案|propose|suggest|recommend|strategy|戦略)',
             r'(?:要件|requirement|user.?story|ユースケース)',
             r'(?:比較|compare|選定|choose|select|which.*(?:better|best))',
             r'(?:explain|教えて|説明|なぜ|why|how.*should)',
-            r'(?:UI.*文言|ラベル|日本語.*テキスト|翻訳|translate)',
+            r'(?:ui.*文言|ラベル|日本語.*テキスト|翻訳|translate)',
         ]
         for pat in design_patterns:
             if re.search(pat, text_lower):
@@ -9899,7 +9905,7 @@ class Agent:
                     _emit_json({
                         "type": "assistant",
                         "message": {
-                            "model": self.config.model,
+                            "model": self.client.last_used_model or self.config.model,
                             "id": _msg_id,
                             "type": "message",
                             "role": "assistant",
