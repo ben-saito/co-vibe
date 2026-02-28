@@ -80,6 +80,32 @@ _active_scroll_region = None
 _active_cancel_events = []  # list of threading.Event objects to signal on Ctrl+C
 _active_cancel_events_lock = threading.Lock()
 
+# ── stream-json output support ─────────────────────────────────────────────
+# When --output-format stream-json is active, sys.stdout is redirected to
+# stderr so TUI output doesn't pollute the JSON stream.  _stream_json_out
+# holds a reference to the real stdout for emitting JSON Lines.
+_stream_json_out = None   # real stdout reference (set in main() for stream-json mode)
+
+class _StderrProxy:
+    """Proxy stdout → stderr (used in stream-json mode to suppress TUI output)."""
+    def write(self, s):
+        sys.stderr.write(s)
+    def flush(self):
+        sys.stderr.flush()
+    def isatty(self):
+        return False
+    def fileno(self):
+        return sys.stderr.fileno()
+    @property
+    def encoding(self):
+        return sys.stderr.encoding
+
+def _emit_json(data):
+    """Write a JSON Line to the real stdout (stream-json mode)."""
+    if _stream_json_out is not None:
+        _stream_json_out.write(json.dumps(data, ensure_ascii=False) + "\n")
+        _stream_json_out.flush()
+
 def _scroll_aware_print(*args, **kwargs):
     """Print within scroll region or normal print.
     When scroll region is active, acquires its lock to prevent text from
@@ -736,11 +762,13 @@ class Config:
         self.session_id = None
         self.list_sessions = False
         self.cwd = os.getcwd()
+        self.output_format = "text"  # --output-format: "text" or "stream-json"
 
         # API keys (loaded from .env or environment)
         self.anthropic_api_key = ""
         self.openai_api_key = ""
         self.groq_api_key = ""
+        self.minimax_api_key = ""
         # Ollama (local LLM provider — no API key needed)
         self.ollama_base_url = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
         self.ollama_enabled = False  # auto-detected during _auto_detect_model
@@ -806,6 +834,8 @@ class Config:
                             self.openai_api_key = val
                         elif key == "GROQ_API_KEY":
                             self.groq_api_key = val
+                        elif key == "MINIMAX_API_KEY":
+                            self.minimax_api_key = val
                         elif key == "CO_VIBE_STRATEGY":
                             self.strategy = val
                         elif key == "CO_VIBE_MODEL":
@@ -863,6 +893,8 @@ class Config:
                         self.openai_api_key = val
                     elif key == "GROQ_API_KEY" and val:
                         self.groq_api_key = val
+                    elif key == "MINIMAX_API_KEY" and val:
+                        self.minimax_api_key = val
                     elif key == "OLLAMA_BASE_URL" and val:
                         self.ollama_base_url = val
                     elif key == "MAX_TOKENS" and val:
@@ -891,6 +923,8 @@ class Config:
             self.openai_api_key = os.environ["OPENAI_API_KEY"]
         if os.environ.get("GROQ_API_KEY"):
             self.groq_api_key = os.environ["GROQ_API_KEY"]
+        if os.environ.get("MINIMAX_API_KEY"):
+            self.minimax_api_key = os.environ["MINIMAX_API_KEY"]
         if os.environ.get("OLLAMA_BASE_URL"):
             self.ollama_base_url = os.environ["OLLAMA_BASE_URL"]
         if os.environ.get("CO_VIBE_STRATEGY"):
@@ -923,8 +957,8 @@ class Config:
         )
         parser.add_argument("-p", "--prompt", help="One-shot prompt (non-interactive)")
         parser.add_argument("-m", "--model", help="Model name (e.g. claude-sonnet-4-6, gpt-5.2)")
-        parser.add_argument("--strategy", choices=["auto", "strong", "fast", "cheap"],
-                            help="Routing strategy: auto/strong/fast/cheap")
+        parser.add_argument("--strategy", choices=["auto", "strong", "fast", "cheap", "opus-minimax"],
+                            help="Routing strategy: auto/strong/fast/cheap/opus-minimax")
         parser.add_argument("-y", "--yes", action="store_true", help="Auto-approve all tool calls")
         parser.add_argument("--debug", action="store_true", help="Debug mode")
         parser.add_argument("--resume", action="store_true", help="Resume last session")
@@ -936,6 +970,8 @@ class Config:
         parser.add_argument("--version", action="version", version=f"co-vibe {__version__}")
         parser.add_argument("--dangerously-skip-permissions", action="store_true",
                             help="Alias for -y (compatibility)")
+        parser.add_argument("--output-format", choices=["text", "stream-json"], default="text",
+                            help="Output format: text (default) or stream-json (JSON Lines for machine use)")
         args = parser.parse_args(argv)
 
         if args.prompt:
@@ -961,6 +997,8 @@ class Config:
             self.temperature = args.temperature
         if args.context_window is not None:
             self.context_window = args.context_window
+        if args.output_format:
+            self.output_format = args.output_format
 
     # Model-specific context window sizes for cloud providers
     MODEL_CONTEXT_SIZES = {
@@ -989,6 +1027,7 @@ class Config:
         "llama3.3:70b": 32768,
         "codellama:34b": 16384,
         "qwen3:32b": 32768,
+        "MiniMax-M2.5": 200000,
     }
 
     # ── 3-tier orchestration ──────────────────────────────────────────────
@@ -1007,10 +1046,11 @@ class Config:
     # Strategy determines which tier to use as default for the main agent loop.
     # "auto" uses balanced for normal, promotes to strong for complex, demotes to fast for simple.
     STRATEGY_TIER_MAP = {
-        "strong": "strong",
-        "auto":   "balanced",   # default tier; orchestrator overrides per-request
-        "fast":   "fast",
-        "cheap":  "fast",
+        "strong":       "strong",
+        "auto":         "balanced",   # default tier; orchestrator overrides per-request
+        "fast":         "fast",
+        "cheap":        "fast",
+        "opus-minimax": "balanced",   # default; orchestrator routes design→strong, coding→coding
     }
 
     # Map model names to providers
@@ -1036,6 +1076,7 @@ class Config:
         "deepseek-coder-v2:16b": "ollama",
         "llama3.3:70b": "ollama",
         "codellama:34b": "ollama",
+        "MiniMax-M2.5": "minimax",
         "qwen3:32b": "ollama",
     }
 
@@ -1466,6 +1507,8 @@ class MultiProviderClient:
         ("ollama",    "qwen3:32b",                   "balanced", 32768),
         ("ollama",    "qwen2.5-coder:7b",            "fast",     32768),
         ("ollama",    "codellama:34b",               "fast",     16384),
+        # MiniMax — high-performance coding at 1/20th cost of Opus
+        ("minimax",   "MiniMax-M2.5",                "coding",   200000),
     ]
 
     PROVIDER_ENDPOINTS = {
@@ -1473,21 +1516,24 @@ class MultiProviderClient:
         "openai":    "https://api.openai.com/v1",
         "groq":      "https://api.groq.com/openai/v1",
         "ollama":    "http://localhost:11434/v1",  # overridden by config
+        "minimax":   "https://api.minimax.io/anthropic",  # Anthropic-compatible API
     }
 
     PROVIDER_KEY_ENVS = {
         "anthropic": "ANTHROPIC_API_KEY",
         "openai":    "OPENAI_API_KEY",
         "groq":      "GROQ_API_KEY",
+        "minimax":   "MINIMAX_API_KEY",
         # Ollama has no API key — uses dummy "ollama" token
     }
 
     # Strategy -> preferred tier ordering
     STRATEGY_TIERS = {
-        "strong":   ["strong", "balanced", "fast"],
-        "auto":     ["balanced", "strong", "fast"],
-        "fast":     ["fast", "balanced", "strong"],
-        "cheap":    ["fast", "balanced", "strong"],
+        "strong":       ["strong", "balanced", "fast"],
+        "auto":         ["balanced", "strong", "fast"],
+        "fast":         ["fast", "balanced", "strong"],
+        "cheap":        ["fast", "balanced", "strong"],
+        "opus-minimax": ["coding", "strong", "balanced", "fast"],  # design→Opus, coding→MiniMax
     }
 
     def __init__(self, config):
@@ -1508,6 +1554,7 @@ class MultiProviderClient:
             "anthropic": getattr(config, "anthropic_api_key", ""),
             "openai": getattr(config, "openai_api_key", ""),
             "groq": getattr(config, "groq_api_key", ""),
+            "minimax": getattr(config, "minimax_api_key", ""),
         }
         for provider, env_var in self.PROVIDER_KEY_ENVS.items():
             key = _config_keys.get(provider, "") or os.environ.get(env_var, "")
@@ -1556,7 +1603,7 @@ class MultiProviderClient:
         endpoint = self.PROVIDER_ENDPOINTS[provider]
         for attempt in range(retries):
             try:
-                if provider == "anthropic":
+                if provider in ("anthropic", "minimax"):
                     url = f"{endpoint}/v1/models"
                     req = urllib.request.Request(url, method="GET", headers={
                         "x-api-key": self._api_keys[provider],
@@ -1947,13 +1994,14 @@ class MultiProviderClient:
 
     # ── Anthropic native API ────────────────────────────────────────────────
 
-    def _chat_anthropic(self, model_id, messages, tools, stream):
-        """Call Anthropic Messages API natively.
+    def _chat_anthropic(self, model_id, messages, tools, stream, provider_override=None):
+        """Call Anthropic Messages API natively (also used for MiniMax via provider_override).
 
         Streaming: yields OpenAI-format chunk dicts.
         Non-streaming: returns OpenAI-format response dict.
         """
-        api_key = self._api_keys["anthropic"]
+        _provider = provider_override or "anthropic"
+        api_key = self._api_keys[_provider]
         system_text, anth_messages = self._messages_to_anthropic(messages)
         anth_tools = self._tools_to_anthropic(tools) if tools else []
 
@@ -1978,7 +2026,7 @@ class MultiProviderClient:
             "anthropic-version": "2023-06-01",
         }
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        url = f"{self.PROVIDER_ENDPOINTS['anthropic']}/v1/messages"
+        url = f"{self.PROVIDER_ENDPOINTS[_provider]}/v1/messages"
 
         if self.debug:
             print(f"{C.DIM}[debug] POST {url} model={model_id} "
@@ -2349,8 +2397,9 @@ class MultiProviderClient:
         while retry_count < MAX_RETRIES:
             tried_providers.add(provider)
             try:
-                if provider == "anthropic":
-                    result = self._chat_anthropic(model_id, messages, tools, stream)
+                if provider in ("anthropic", "minimax"):
+                    result = self._chat_anthropic(model_id, messages, tools, stream,
+                                                 provider_override=provider)
                 else:
                     result = self._chat_openai_compat(
                         provider, model_id, messages, tools, stream
@@ -9358,8 +9407,8 @@ class Agent:
         if config.model and config.model != config.DEFAULT_MODEL:
             return config.model
 
-        # If strategy is not "auto", always use the strategy's fixed tier
-        if config.strategy != "auto":
+        # If strategy is not "auto" and not "opus-minimax", always use the strategy's fixed tier
+        if config.strategy not in ("auto", "opus-minimax"):
             tier = Config.STRATEGY_TIER_MAP.get(config.strategy, "balanced")
             return f"tier:{tier}"
 
@@ -9368,7 +9417,15 @@ class Agent:
             return f"tier:{self._last_tier}"
 
         # Auto-detect complexity from user text
-        classified_tier = self._classify_complexity(user_text)
+        # opus-minimax strategy: route by task type (design→Opus, coding→MiniMax)
+        if config.strategy == "opus-minimax":
+            task_type = self._classify_task_type(user_text)
+            if task_type == "design":
+                classified_tier = "strong"   # → Opus
+            else:
+                classified_tier = "coding"   # → MiniMax
+        else:
+            classified_tier = self._classify_complexity(user_text)
         tier = classified_tier
 
         # Consult ExecutionMemory for tier recommendation based on past results
@@ -9401,8 +9458,33 @@ class Agent:
         return f"tier:{tier}"
 
     @staticmethod
+    def _classify_task_type(text):
+        """Classify task as 'design' or 'coding' for opus-minimax strategy.
+        Design tasks → Opus (strong tier), Coding tasks → MiniMax (coding tier).
+        """
+        if not text:
+            return "coding"
+        text_lower = text.lower()
+
+        # Design / documentation / planning / review patterns
+        design_patterns = [
+            r'(?:設計|アーキテクチャ|design|architect|plan|方針|構成)',
+            r'(?:ドキュメント|README|仕様書|document|spec|survey|論文)',
+            r'(?:レビュー|review|分析|analysis|検討|evaluate|判断)',
+            r'(?:提案|propose|suggest|recommend|strategy|戦略)',
+            r'(?:要件|requirement|user.?story|ユースケース)',
+            r'(?:比較|compare|選定|choose|select|which.*(?:better|best))',
+            r'(?:explain|教えて|説明|なぜ|why|how.*should)',
+            r'(?:UI.*文言|ラベル|日本語.*テキスト|翻訳|translate)',
+        ]
+        for pat in design_patterns:
+            if re.search(pat, text_lower):
+                return "design"
+        return "coding"
+
+    @staticmethod
     def _classify_complexity(text):
-        """Classify user request complexity into strong/balanced/fast."""
+        """Classify user request complexity into strong/balanced/fast/coding."""
         if not text:
             return "balanced"
         text_lower = text.lower()
@@ -9794,6 +9876,43 @@ class Agent:
                 # 3. Add to history
                 self.session.add_assistant_message(text, tool_calls if tool_calls else None)
 
+                # stream-json: emit assistant message
+                if self.config.output_format == "stream-json" and (text or tool_calls):
+                    _msg_id = f"msg_{uuid.uuid4().hex[:24]}"
+                    _content = []
+                    if text:
+                        _content.append({"type": "text", "text": text})
+                    if tool_calls:
+                        for _tc in tool_calls:
+                            _fn = _tc.get("function", {})
+                            _raw_args = _fn.get("arguments", "{}")
+                            try:
+                                _parsed_args = json.loads(_raw_args) if isinstance(_raw_args, str) else _raw_args
+                            except (json.JSONDecodeError, ValueError):
+                                _parsed_args = {"raw": str(_raw_args)}
+                            _content.append({
+                                "type": "tool_use",
+                                "id": _tc.get("id", f"toolu_{uuid.uuid4().hex[:24]}"),
+                                "name": _fn.get("name", ""),
+                                "input": _parsed_args,
+                            })
+                    _emit_json({
+                        "type": "assistant",
+                        "message": {
+                            "model": self.config.model,
+                            "id": _msg_id,
+                            "type": "message",
+                            "role": "assistant",
+                            "content": _content,
+                            "stop_reason": "end_turn" if not tool_calls else "tool_use",
+                            "usage": {
+                                "input_tokens": self.session.get_token_estimate(),
+                                "output_tokens": len(text) // 4 if text else 0,
+                            },
+                        },
+                        "session_id": self.session.session_id,
+                    })
+
                 # 4. If no tool calls, we're done
                 if not tool_calls:
                     break
@@ -9894,6 +10013,15 @@ class Agent:
 
                     # Execute all in parallel, buffer results, display in original order
                     futures_map = {}
+                    # stream-json: emit tool_use for all parallel calls before execution
+                    if self.config.output_format == "stream-json":
+                        for _vtc_id, _vtool_name, _vtool_params, _vtool in validated_calls:
+                            _emit_json({
+                                "type": "tool_use",
+                                "tool": f"{_vtool_name}Tool",
+                                "input": _vtool_params,
+                                "id": _vtc_id,
+                            })
                     pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
                     try:
                         for item in validated_calls:
@@ -9921,6 +10049,15 @@ class Agent:
                         self.tui.show_tool_result(tool_name, result.output, result.is_error,
                                                   duration=_pdur, params=tool_params)
                         results.append(result)
+                        # stream-json: emit tool_result after parallel execution
+                        if self.config.output_format == "stream-json":
+                            _emit_json({
+                                "type": "tool_result",
+                                "tool": f"{tool_name}Tool",
+                                "output": str(result.output) if result.output is not None else "",
+                                "id": tc_id,
+                                "is_error": result.is_error,
+                            })
                 else:
                     # Sequential execution (preserves ordering for side-effecting tools)
                     for tc_id, tool_name, tool_params, tool in validated_calls:
@@ -9934,6 +10071,14 @@ class Agent:
                             is_long_op = tool_name in ("Bash", "WebFetch", "WebSearch")
                             if is_long_op:
                                 self.tui.start_tool_status(tool_name)
+                            # stream-json: emit tool_use before execution
+                            if self.config.output_format == "stream-json":
+                                _emit_json({
+                                    "type": "tool_use",
+                                    "tool": f"{tool_name}Tool",
+                                    "input": tool_params,
+                                    "id": tc_id,
+                                })
                             _tool_t0 = time.time()
                             output = tool.execute(tool_params)
                             _tool_dur = time.time() - _tool_t0
@@ -9945,6 +10090,15 @@ class Agent:
                             self.tui.show_tool_result(tool_name, output, is_error=_is_err,
                                                       duration=_tool_dur, params=tool_params)
                             results.append(ToolResult(tc_id, output, _is_err))
+                            # stream-json: emit tool_result after execution
+                            if self.config.output_format == "stream-json":
+                                _emit_json({
+                                    "type": "tool_result",
+                                    "tool": f"{tool_name}Tool",
+                                    "output": str(output) if output is not None else "",
+                                    "id": tc_id,
+                                    "is_error": _is_err,
+                                })
 
                             # Refresh file watcher snapshot after writes
                             if tool_name in ("Write", "Edit") and self.file_watcher.enabled:
@@ -10137,10 +10291,16 @@ def main():
             print(f"{s['id']:<20} {s['modified']:<18} {s['messages']:<10} {s['size']:<10}")
         return
 
+    # stream-json mode: redirect stdout → stderr so TUI output doesn't pollute JSON stream
+    global _stream_json_out
+    if config.output_format == "stream-json":
+        _stream_json_out = sys.stdout
+        sys.stdout = _StderrProxy()
+
     # Show banner immediately so user sees output while connecting
     tui = TUI(config)
-    if not config.prompt:
-        tui.banner(config, model_ok=True)  # skip banner in one-shot mode (-p)
+    if not config.prompt and config.output_format != "stream-json":
+        tui.banner(config, model_ok=True)  # skip banner in one-shot / stream-json mode
 
     # Check API provider connection
     client = MultiProviderClient(config)
@@ -10292,8 +10452,34 @@ def main():
 
     # One-shot mode
     if config.prompt:
+        # stream-json: emit init before running
+        if config.output_format == "stream-json":
+            _emit_json({
+                "type": "system",
+                "subtype": "init",
+                "cwd": config.cwd,
+                "session_id": session.session_id,
+                "tools": registry.names(),
+                "model": config.model,
+                "permissionMode": "default",
+            })
+        _run_start_time = time.time()
         agent.run(config.prompt)
         session.save()
+        # stream-json: emit result after running
+        if config.output_format == "stream-json":
+            _emit_json({
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "duration_ms": int((time.time() - _run_start_time) * 1000),
+                "session_id": session.session_id,
+                "total_cost_usd": 0.0,
+                "usage": {
+                    "input_tokens": session.get_token_estimate(),
+                    "output_tokens": 0,
+                },
+            })
         return
 
     # Interactive mode
